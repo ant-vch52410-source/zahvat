@@ -8,17 +8,18 @@ import * as db from './db.js';
 import {
   toCsv, selectForExport, mergeEntries, formatTime, formatShort, formatLocal,
   fileStamp, isSameDay, appendPhrase, normalizeForSearch, applyTag, splitTag,
-  parseLists, typeAmount, formatAmount, financeText, DEFAULT_LISTS, MAX_ACCOUNTS, MAX_CATS,
+  parseLists, typeAmount, formatAmount, financeText, DEFAULT_LISTS,
   RECEIPT_TAG, parseReceiptQr, receiptLabel, exportGroupKey, makeExportBatch, mergeExportBatches,
 } from './core.js';
 import {PhonePlan} from './plan.js';
 import {DriveExchange} from './sync.js';
 import {adjustedBalances,isLocked,isFinancial,isPurchaseFact} from './sync-core.js';
+import {RegularOperations} from './regular.js';
 import { Dictation } from './speech.js';
 import { CaptureForm, SECTIONS, recordKind, recordText } from './capture.js';
 
 /** Версия программы — показывается в меню; поднимается вместе с VERSION в sw.js. */
-const APP_VERSION = '9.5.3';
+const APP_VERSION = '9.6.0';
 const $ = (id) => document.getElementById(id);
 const ui = {
   text: $('text'), interim: $('interim'), mic: $('btnMic'), save: $('btnSave'), clear: $('btnClear'), status: $('status'),
@@ -61,11 +62,22 @@ let lists = { ...DEFAULT_LISTS, loadedAt: null };   // счета и стать�
 let amount = '';           // набранная сумма как строка: «800», «12500,5»
 let account = 'Виза';        // выбранный счёт
 let cat = null;            // выбранная статья или null
+let preferences = {theme:'system',start:'capture',account:''};
 const captureForm = new CaptureForm(() => { saveDraftSoon(); updateSaveButton(); });
+captureForm.saveReferences = value => db.setSetting('captureLocalRefs',value);
 captureForm.onCategory = name => { cat=name; renderFin(); saveDraftSoon(); };
-captureForm.onMode = () => { cat=null; $('catSearch').value=''; renderFin(); };
+captureForm.beforeMode = () => { if(captureForm.planned)saveDraftNow(); };
+captureForm.onMode = () => {
+  if(captureForm.planned)loadSectionDraft(null,true,false,captureForm.mode);
+  else{cat=null;$('catSearch').value='';renderFin();}
+};
 captureForm.beforePlan = () => saveDraftNow();
-captureForm.afterPlan = () => loadSectionDraft(null, captureForm.planned);
+captureForm.afterPlan = mode => loadSectionDraft(null,captureForm.planned,false,captureForm.planned?mode:undefined);
+const regular = new RegularOperations({
+  load:()=>db.getSetting('regularOperations'),save:rows=>db.setSetting('regularOperations',rows),
+  options:mode=>({accounts:availableAccounts(),articles:articlesFor(mode)}),
+  apply:applyRegular,changed:renderFin
+});
 
 
 const ICON_VOICE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" class="fill"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>';
@@ -108,6 +120,7 @@ function setTag(tag) {
   if(tag===FIN_TAG)tag=null;
   if(tag==='Идеи')tag='Идея';if(tag==='Мысли')tag='Заметка';
   selectedTag=tag&&TAGS.includes(tag)?tag:null;
+  ui.btnScan.hidden=!!selectedTag;
   for(const b of ui.tags.querySelectorAll('.tag'))b.setAttribute('aria-pressed',String((b.dataset.tag||null)===selectedTag));
   captureForm.setTag(selectedTag);renderFin();
 }
@@ -119,24 +132,67 @@ function renderFin() {
   renderDriveBalance();
   ui.amount.textContent = formatAmount(amount);
   ui.amount.classList.toggle('empty', !amount);
-  const accs = lists.accounts.slice(0, MAX_ACCOUNTS);
+  const accs = availableAccounts();
   if (!accs.includes(account)) account = accs.find(n=>n.toLocaleLowerCase()==='виза') || accs[0] || null;
-  fillButtons(ui.accounts, accs, account);
+  ui.accounts.replaceChildren(...accs.map(name=>new Option(name,name)));
+  ui.accounts.value=account||'';
   captureForm.lists=lists;
-  fillButtons(ui.cats, captureForm.articles().slice(0,10), cat);
+  regular.shortcuts(ui.cats,captureForm.mode);
   if(document.activeElement!==$('catSearch'))$('catSearch').value=cat||'';
   updateSaveButton();
 }
 
-function fillButtons(box, names, selected) {
-  box.replaceChildren(...names.map(name => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = name;
-    b.dataset.name = name;
-    b.setAttribute('aria-pressed', String(name === selected));
-    return b;
-  }));
+function availableAccounts() {
+  return captureForm.catalog.accounts?.map(row=>row.name)||lists.accounts;
+}
+function defaultAccount(){
+  const names=availableAccounts();
+  return names.includes(preferences.account)?preferences.account:names.find(name=>name.toLocaleLowerCase()==='виза')||names[0]||'';
+}
+function applyTheme(){
+  if(preferences.theme==='light'||preferences.theme==='dark')document.documentElement.dataset.theme=preferences.theme;
+  else delete document.documentElement.dataset.theme;
+}
+async function restorePhoneSettings(){
+  const local=await db.getSetting('captureLocalRefs');
+  if(local&&Array.isArray(local.folders)&&Array.isArray(local.projects)){
+    const clean=rows=>rows.filter(row=>typeof row?.id==='string'&&row.id.startsWith('local-')&&typeof row.name==='string'&&row.name.trim());
+    captureForm.local={folders:clean(local.folders),projects:clean(local.projects)};
+  }
+  preferences={...preferences,...await db.getSetting('phonePreferences')};
+  applyTheme();
+  await regular.restore();
+}
+function openSettings(){
+  const dialog=$('settingsDialog'),form=$('settingsForm');
+  const {theme,start,account:choice}=form.elements;
+  theme.value=preferences.theme;start.value=preferences.start;
+  choice.replaceChildren(new Option('Выбирать автоматически',''),...availableAccounts().map(name=>new Option(name,name)));
+  choice.value=availableAccounts().includes(preferences.account)?preferences.account:'';
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const next={theme:theme.value,start:start.value,account:choice.value};
+    try{await db.setSetting('phonePreferences',next);}
+    catch(error){showToast('Ошибка: '+error.message);return;}
+    preferences=next;applyTheme();
+    account=defaultAccount();renderFin();saveDraftSoon();dialog.close();
+  };
+  dialog.showModal();
+}
+function articlesFor(mode) {
+  return captureForm.catalog.articles?.filter(row=>row.mode===mode).map(row=>row.name)
+    || (mode==='income'?['Зарплата','Доп.заработок','Проценты','Прочее']:lists.cats);
+}
+function applyRegular(row) {
+  if(!availableAccounts().includes(row.account)||!articlesFor(row.mode).includes(row.article)){
+    showToast('Проверьте счёт и статью в шаблоне операции.');return;
+  }
+  if(captureForm.mode!==row.mode&&captureForm.planned){
+    saveDraftNow();loadSectionDraft(null,true,false,row.mode);
+  }
+  captureForm.mode=row.mode;
+  ui.text.value=row.title;amount=String(row.amount/100).replace('.',',');cat=row.article;account=row.account;
+  captureForm.render();renderFin();saveDraftSoon();
 }
 
 /** Сумма набрана и больше нуля — запись будет расходом. */
@@ -188,7 +244,9 @@ function saveDraftSoon() {
   draftTimer = setTimeout(saveDraftNow, 300);
 }
 /** Черновики разделены: запуск обычных Финансов не превращает план в фактический расход. */
-function draftSlot(tag, planned = false) { return tag || (planned ? 'finance-plan' : 'finance'); }
+function draftSlot(tag, planned = false, mode = captureForm.mode) {
+  return tag || (planned ? (mode==='income'?'finance-plan-income':'finance-plan') : 'finance');
+}
 function saveDraftNow() {
   clearTimeout(draftTimer);
   try {
@@ -203,14 +261,14 @@ function saveDraftNow() {
   } catch { /* основной список хранится отдельно в IndexedDB */ }
 }
 /** Восстановить только выбранный черновик, остальные остаются на телефоне. */
-function loadSectionDraft(tag, planned = false, startup = false) {
-  activeDraftSlot=draftSlot(tag,planned);
+function loadSectionDraft(tag, planned = false, startup = false, mode) {
+  activeDraftSlot=draftSlot(tag,planned,mode);
   const d=draftBank[activeDraftSlot];
-  ui.text.value=d?.text||'';draftVoice=!!d?.voice;amount=d?.amount||'';cat=d?.cat||null;account=d?.account||'Виза';
+  ui.text.value=d?.text||'';draftVoice=!!d?.voice;amount=d?.amount||'';cat=d?.cat||null;account=d?.account||defaultAccount();
   pendingStructuredId=d?.editing||null;
   structuredEditing=entries.find(e=>e.id===pendingStructuredId&&!e.exportedAt)||null;
   setTag(tag);
-  captureForm.restore({...d?.capture,tag:tag||'',planned,date:startup?new Date().toLocaleDateString('ru-RU'):d?.capture?.date});
+  captureForm.restore({...d?.capture,tag:tag||'',planned,mode:mode||d?.capture?.mode,date:startup?new Date().toLocaleDateString('ru-RU'):d?.capture?.date});
   if(startup){captureForm.planned=false;captureForm.mode=d?.capture?.mode||'expense';captureForm.render();}
   renderFin();updateSaveButton();
 }
@@ -221,7 +279,7 @@ function restoreDraft() {
     if(bank&&typeof bank==='object'&&!Array.isArray(bank))draftBank=bank;
     const old=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');
     if(old&&typeof old==='object'){
-      const slot=draftSlot(old.capture?.tag||old.tag,old.capture?.planned===true);
+      const slot=draftSlot(old.capture?.tag||old.tag,old.capture?.planned===true,old.capture?.mode||'expense');
       if(!draftBank[slot])draftBank[slot]=old;
       // Сначала надёжно сохраняем миграцию; прежний ключ уберётся при следующем сохранении.
       localStorage.setItem(DRAFTS_KEY,JSON.stringify(draftBank));
@@ -258,7 +316,7 @@ function restore(s) {
   saveDraftNow();
 }
 function resetInput() {
-  ui.text.value='';draftVoice=false;amount='';cat=null;account='Виза';captureForm.reset();renderFin();
+  ui.text.value='';draftVoice=false;amount='';cat=null;account=defaultAccount();captureForm.reset();renderFin();
 }
 
 let structuredEditing=null,pendingStructuredId=null;
@@ -311,7 +369,7 @@ async function savePlanFact(payload,purchase){
   await db.savePurchaseFact(entry,purchase);
   entries.push(entry);
   render();drive.schedule(true);
-  showToast('Расход сохранён на телефоне · ждёт ПК');
+  showToast((payload.mode==='income'?'Доход':'Расход')+' сохранён на телефоне · ждёт ПК');
 }
 
 function hasPendingPurchaseFact(entry){
@@ -499,7 +557,7 @@ function editStructured(e){
   const p=e.payload;closeAll();structuredEditing=e;
   setTag({finance:null,task:'Задача',note:'Заметка',idea:'Идея',time:'Время',work:'Работа'}[p.kind]);
   ui.text.value=p.text||'';draftVoice=e.source==='voice';
-  const values={...p,project:p.project?.id?String(p.project.id):'',client:p.client?.id?String(p.client.id):'',folder:p.folder?.id?String(p.folder.id):'',activity:p.activity?.id?String(p.activity.id):'',from:p.account,to:p.to_account,workAmount:p.kind==='work'?String(p.amount/100).replace('.',','):''};
+  const values={...p,project:captureForm.fieldValue('projects',p.project),client:p.client?.id?String(p.client.id):'',folder:captureForm.fieldValue('folders',p.folder),activity:p.activity?.id?String(p.activity.id):'',from:p.account,to:p.to_account,workAmount:p.kind==='work'?String(p.amount/100).replace('.',','):''};
   captureForm.restore({tag:selectedTag,mode:p.mode||'expense',planned:p.planned===true,date:p.day?new Date(p.day+'T12:00:00').toLocaleDateString('ru-RU'):undefined,values});
   activeDraftSlot=draftSlot(selectedTag,p.planned===true);amount=p.kind==='finance'?String(p.amount/100).replace('.',','):'';account=p.account||account;cat=p.article||null;renderFin();saveDraftSoon();updateSaveButton();
 }
@@ -950,6 +1008,7 @@ async function restoreJson(file) {
   const fl = await db.getSetting('finLists');
   if (fl && fl.accounts && fl.cats) { lists = fl; renderFin(); }
   const catalog=await db.getSetting('captureCatalog');if(catalog?.app==='zahvat-catalog')captureForm.catalog=catalog;captureForm.lists=lists;captureForm.render();renderFin();
+  await restorePhoneSettings();captureForm.render();renderFin();
   entries = await db.getAllEntries();
   await loadExportBatches();render();
   drive.schedule(true);
@@ -996,6 +1055,8 @@ async function onMenuAction(act) {
   try {
     if (act === 'all') openAll();
     else if (act === 'drive') openDriveDialog();
+    else if (act === 'regular') regular.open();
+    else if (act === 'settings') openSettings();
     else if (act === 'lists') ui.fileLists.click();
     else if (act === 'share' || act === 'download' || act === 'copy') await exportCsv('new', act);
     else if (act === 'period') openExportDialog();
@@ -1012,6 +1073,7 @@ async function onMenuAction(act) {
 function wire() {
   $('viewCapture').onclick=()=>setPhoneView(false);
   $('viewPlan').onclick=()=>setPhoneView(true);
+  $('settingsClose').onclick=()=>$('settingsDialog').close();
   $('driveClose').onclick=()=>$('driveDlg').close();
   $('driveConnect').onclick=()=>ui.fileLists.click();
   $('driveNow').onclick=()=>{drive.schedule(true);};
@@ -1048,18 +1110,9 @@ function wire() {
     const b = ev.target.closest('button[data-key]');
     if (b) pressKey(b.dataset.key);
   });
-  ui.accounts.addEventListener('click', (ev) => {
-    const b = ev.target.closest('button[data-name]');
-    if (!b) return;
-    account = b.dataset.name;
+  ui.accounts.addEventListener('change', () => {
+    account = ui.accounts.value;
     try { localStorage.setItem(ACCOUNT_KEY, account); } catch { /* не страшно */ }
-    renderFin();
-  });
-  ui.cats.addEventListener('click', (ev) => {
-    const b = ev.target.closest('button[data-name]');
-    if (!b) return;
-    cat = cat === b.dataset.name ? null : b.dataset.name;
-    $('catSearch').value=cat||'';captureForm.closeOptions();
     renderFin();
     saveDraftSoon();
   });
@@ -1157,6 +1210,8 @@ async function init() {
     const saved = await db.getSetting('finLists');
     if (saved && saved.accounts && saved.cats) lists = saved;
     const catalog=await db.getSetting('captureCatalog');if(catalog&&catalog.app==='zahvat-catalog'&&catalog.v===1)captureForm.catalog=catalog;
+    await restorePhoneSettings();
+    if(!draftBank.finance?.account)account=defaultAccount();
     captureForm.lists=lists;captureForm.render();
   } catch { /* остаются примеры */ }
   renderFin();
@@ -1169,6 +1224,7 @@ async function init() {
   }
   render();
   await phonePlan.init();
+  if(preferences.start==='plan')setPhoneView(true);
   await drive.init();
   await refreshDrive();
 }
@@ -1190,7 +1246,7 @@ function prepareOffline() {
 function setPhoneView(plan){
   $('captureView').hidden=plan;$('phonePlanView').hidden=!plan;
   $('viewCapture').setAttribute('aria-pressed',String(!plan));$('viewPlan').setAttribute('aria-pressed',String(plan));
-  $('btnScan').hidden=plan;ui.mic.hidden=plan;if(plan)phonePlan.refresh();
+  ui.btnScan.hidden=plan||!!selectedTag;ui.mic.hidden=plan;if(plan)phonePlan.refresh();
 }
 function isFinancialLocked(e){return isFinancial(e)&&!!(e.cloudRevision||e.cloudSending);}
 async function refreshDrive(){

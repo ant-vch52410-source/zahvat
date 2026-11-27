@@ -374,3 +374,66 @@ fieldset input { width: 22px; height: 22px; }
 .fact-fields button { font-size: 12px; white-space: nowrap; }
 .purchase-undo { flex: none; min-height: 24px; padding: 2px 5px; font-size: 11px; color: var(--accent); }
 #phonePlanView .footer { flex-wrap: wrap; }
+
+/* Согласованная компоновка записи и сценария (36.3). */
+.home #captureView { overflow-y: auto; }
+.home .sectionnav { padding-bottom: 2px; border: 0; }
+.home .sectionnav button { height: 30px; }
+.home .sectionnav svg { width: 18px; height: 18px; }
+.home .section-heading { margin: 5px 0; min-height: 18px; }
+.home .section-heading h2 { font-size: 14px; }
+.home .compose textarea { height: 45px; font-size: 14px; padding: 5px 7px; }
+.capture-panel .fin-grid { margin-top: 5px; }
+.capture-panel .fields:not(.transfer-fields) { margin-top: 5px; }
+.mode-row .mode button, #planToggle { min-height: 23px; padding-block: 1px; }
+.mode-row .mode button { padding-inline: 3px; }
+.capture-panel .pad { margin-top: 4px; }
+.capture-panel .pad button { min-height: 30px; height: 30px; }
+.capture-panel .sum { height: 29px; border: 0; padding: 0; background: transparent; text-align: left; }
+.date-caption { margin: 4px 0 1px; }
+#opDateBox { margin-top: 0; }
+#fundHint { min-height: auto; margin: 3px 0; }
+#captureAccount select { height: 29px; }
+#categoryArea .picker { margin: 4px 0; }
+#categoryArea .picker input { height: 30px; }
+#categoryArea .picker .options { top: 32px; }
+#categoryArea .chevron { top: 6px; }
+#cats { gap: 3px; margin-top: 4px; }
+#cats button { min-height: 26px; padding-block: 1px; }
+.home .actions { grid-template-columns: minmax(0,1fr) 34px 34px minmax(0,2fr); gap: 4px; margin: 6px 0 3px; }
+.home .actions button { min-height: 30px; height: 30px; }
+.home .actions #btnSave { min-height: 30px; height: 30px; }
+.home .actions .mic, #btnScan {
+  position: static; inset: auto; width: 34px; border-radius: 7px;
+  border: 1px solid var(--line); box-shadow: none; padding: 0;
+}
+.home .actions .mic svg, #btnScan svg { width: 17px; height: 17px; }
+.home .actions .mic.recording { border-color: var(--mic); animation: none; }
+.home .actions:has(#btnScan[hidden]) { grid-template-columns: minmax(0,1fr) 34px minmax(0,2fr); }
+.home .recent-panel { margin-top: 3px; padding-bottom: 0; }
+#captureView > .status { margin-top: 0; }
+#regularList .regular-row {
+  display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; justify-content: space-between;
+  width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
+  min-height: 32px; text-align: left; overflow-wrap: anywhere;
+}
+#regularList .regular-row small { color: var(--muted); font-size: 11px; }
+#regularRemove { color: var(--mic); }
+#referenceDialog .field input { font-size: 16px; }
+.totals { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; }
+.totals .units { white-space: nowrap; }
+.graph .axis { display: grid; grid-template-columns: 1fr 1fr 1fr; }
+.graph .axis :nth-child(2) { text-align: center; }
+.graph .axis :last-child { text-align: right; }
+.plan-content .section h2 { margin-right: auto; }
+.plan-content .section { gap: 6px; }
+html[data-theme="light"] {
+  color-scheme: light; --bg:#f4f5f7; --card:#fff; --text:#16191d; --muted:#5d6570;
+  --line:#d9dde3; --accent:#1f5fa8; --on-accent:#fff; --accent-soft:#e3edf9;
+  --chip:#eceef2; --mic:#c62f2f; --mic-soft:#fbe6e6; --warn:#8a5a00; --warn-soft:#fff3d6; --focus:#2f7de1;
+}
+html[data-theme="dark"] {
+  color-scheme: dark; --bg:#111317; --card:#1b1f25; --text:#e8eaed; --muted:#a0a7b1;
+  --line:#2e343c; --accent:#5b9be6; --on-accent:#0b1a2c; --accent-soft:#1c2c40;
+  --chip:#262b33; --mic:#f07070; --mic-soft:#3a1f1f; --warn:#f0c060; --warn-soft:#3a2f12; --focus:#7fb3f0;
+}

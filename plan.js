@@ -3,6 +3,10 @@ import * as db from './db.js';
 import {adjustedBalances,isPurchaseFact} from './sync-core.js';
 import {cents,purchasePayload,isoDay} from './capture.js';
 const money=n=>(n/100).toLocaleString('ru-RU',{minimumFractionDigits:n%100?2:0,maximumFractionDigits:2})+' ₽';
+const thousands=(n,fixed=false)=>(n/100000).toLocaleString('ru-RU',{
+  minimumFractionDigits:fixed?1:0,maximumFractionDigits:fixed?1:Math.abs(n)<1000?5:2
+});
+const operations=packet=>[...(packet?.purchases||[]),...(packet?.receipts||[])];
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const node=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;};
 const localId=id=>'capture:'+id;
@@ -17,7 +21,9 @@ export function purchaseFactPayload(purchase,raw,day=isoDay(),account=''){
   const target=purchase.pending
     ?{captureId:purchase.captureId,captureRevision:purchase.captureRevision}
     :{id:purchase.id,version:purchase.version};
-  return {v:5,kind:'finance',mode:'expense',text:purchase.title,account,amount,day,purchase:target};
+  const income=purchase.kind==='income';
+  return {v:income?7:5,kind:'finance',mode:income?'income':'expense',text:purchase.title,
+    account:income?purchase.account:account,amount,day,purchase:target};
 }
 
 const captureKey=(id,revision)=>localId(id)+':'+revision;
@@ -34,7 +40,7 @@ function decoratePurchase(purchase,facts,applied){
 
 /** Учитывать локальную запись ровно до соответствующего снимка ПК, независимо от задержки квитанции. */
 export function mergedPurchases(packet,entries,balances){
-  const rows=(packet?.purchases||[]).map(p=>({...p}));
+  const rows=operations(packet).map(p=>({...p}));
   const origins=new Set(rows.filter(p=>p.captureId).map(p=>p.captureId+':'+p.captureRevision));
   const applied=new Map((balances?.applied||[]).map(p=>[p.id,p.revision]));
   for(const e of entries){
@@ -42,6 +48,7 @@ export function mergedPurchases(packet,entries,balances){
     if(origins.has(e.id+':'+e.updatedAt)||applied.get(e.id)===e.updatedAt)continue;
     rows.push({id:localId(e.id),version:e.updatedAt,captureId:e.id,captureRevision:e.updatedAt,
       title:p.text,account:p.account,amount:p.amount,day:p.day,included:true,eligible:true,pending:true,
+      ...(p.mode==='income'?{kind:'income'}:{}),
       error:e.deliveryError||'',delivery:e.delivery});
   }
   const facts=new Map();
@@ -73,9 +80,9 @@ export function projectScenario(packet,choices,offset=0){
   const purchases=new Map(packet.purchases.map(p=>[p.id,p]));
   const start=packet.start||packet.curve[0]?.day;
   const tomorrow=new Date(Date.parse(start+'T12:00:00')+86400000).toLocaleDateString('sv-SE');
-  return packet.curve.map(point=>{
+  return (packet.scenarioCurve||packet.curve).map(point=>{
     let spending=0;
-    for(const choice of choices){const p=purchases.get(choice.id),day=choice.day&&choice.day<=start?tomorrow:choice.day;if(p&&p.eligible!==false&&choice.included&&day&&day<=point.day)spending+=p.amount;}
+    for(const choice of choices){const p=purchases.get(choice.id),day=choice.day&&choice.day<=start?tomorrow:choice.day;if(p&&p.eligible!==false&&choice.included&&day&&day<=point.day)spending+=p.kind==='income'?-p.amount:p.amount;}
     return {...point,free:point.free+(typeof offset==='function'?offset(point.day):offset),cushion:point.cushion-spending};
   });
 }
@@ -146,6 +153,8 @@ export class PhonePlan{
   openFact(purchase){
     this.factPurchase=purchase;
     document.getElementById('planFactTitle').textContent=purchase.title;
+    document.querySelector('#planFactDetails small').textContent=purchase.kind==='income'?'Сегодня · '+purchase.account:'Сегодня · с накопительного';
+    this.factSave.textContent=purchase.kind==='income'?'Записать доход':'Записать расход';
     this.factAmount.value=money(purchase.amount).slice(0,-2);
     this.showFactError();
     this.factDialog.showModal();
@@ -178,23 +187,26 @@ export class PhonePlan{
     if(this.packet){
       const totals=node('section','totals');
       for(const [caption,value] of [['Свободно сейчас',this.packet.freeNow+this.offset(isoDay())],['Подушка сейчас',this.packet.cushionNow]]){
-        const box=node('div');box.append(node('small','',caption),node('strong','',money(value)));totals.append(box);
+        const box=node('div'),amount=node('strong','',thousands(value,true));amount.title=money(value);box.append(node('small','',caption),amount);totals.append(box);
       }
+      totals.append(node('small','units','тыс. ₽'));
       const asOf=this.drive.state.snapshot.balances?.asOf;
       const adjustments=adjustedBalances(this.drive.state.snapshot.balances,this.entries(),isoDay())||[];
       const note=adjustments.some(a=>a.uncertain)?' · есть неразобранные':adjustments.some(a=>a.pending)?' · с новыми записями':'';
       root.append(totals,node('p','stamp','Данные ПК · '+new Date(asOf).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})+note));
       const graph=node('section','graph');graph.setAttribute('aria-label','Прогноз сценария');
       graph.innerHTML='<div class="legend"><span>● Свободно</span><span>● Подушка</span><span class="units">тыс. ₽</span></div><svg viewBox="0 0 320 90" role="img" aria-label="Прогноз свободных денег и подушки"></svg><div class="axis"></div>';
-      graph.querySelector('.axis').append(node('span','',this.packet.start.slice(8,10)+'.'+this.packet.start.slice(5,7)),node('span','','3 месяца'),node('span','',this.packet.end.slice(8,10)+'.'+this.packet.end.slice(5,7)));root.append(graph);
+      for(const {day} of graphSamples(this.packet.curve))graph.querySelector('.axis').append(node('span','',day.slice(8,10)+'.'+day.slice(5,7)));
+      root.append(graph);
     }else root.append(node('p','notice','Прогноз появится после обмена с ПК. Покупки можно добавлять сейчас, в том числе без интернета.'));
     const section=node('div','section'),add=node('button','purchase-add','+');add.id='planAdd';add.type='button';add.title='Добавить покупку';add.setAttribute('aria-label',add.title);add.setAttribute('aria-expanded',String(this.formOpen));add.setAttribute('aria-controls','planPurchaseForm');
     add.onclick=()=>{this.formOpen=!this.formOpen;this.render();if(this.formOpen)document.getElementById('planPurchaseTitle').focus();};
-    section.append(node('h2','','Мой сценарий'),node('small','','1 сценарий · 3 месяца'),add);root.append(section);
+    const caption=this.purchases.some(p=>p.kind==='income')?'Покупки и поступления':'Покупки';
+    section.append(node('h2','',caption),node('small','','тыс. ₽'),add);root.append(section);
     if(this.packet){const info=node('p','notice');info.id='planMinimum';root.append(info);}
     root.append(this.creationForm());
     const list=node('div');list.id='planPurchases';list.tabIndex=0;
-    list.setAttribute('role','region');list.setAttribute('aria-label','Покупки сценария');
+    list.setAttribute('role','region');list.setAttribute('aria-label',caption);
     const popup=node('div','purchase-actions');popup.id='planPurchaseActions';popup.setAttribute('popover','auto');
     const record=node('button','','В факт…');record.type='button';record.autofocus=true;
     const remove=node('button','purchase-remove','Удалить');remove.type='button';popup.append(record,remove);
@@ -202,9 +214,10 @@ export class PhonePlan{
     for(const p of this.purchases){
       const c=this.draft.choices.find(c=>c.id===p.id);
       if(c.removed&&c.version===p.version)continue;
-      const row=node('article','purchase'),title=node('strong','',p.title),amount=node('span','',money(p.amount));title.title=p.title;amount.title='Из общей подушки';
+      const row=node('article','purchase'),title=node('strong','',p.title),amount=node('span','',(p.kind==='income'?'+':'')+thousands(p.amount));title.title=p.title;amount.title=money(p.amount);
+      const factStatus=p.kind==='income'?'Доход ждёт ПК':'Расход ждёт ПК';
       let name=title;
-      if(p.pending||p.factPending){name=node('span','purchase-name');const dot=node('span','pending-dot','●');dot.title=p.factPending?'Расход ждёт ПК':'Ждёт ПК';dot.setAttribute('aria-label',dot.title);name.append(dot,title);row.title=p.factError||p.error||dot.title;}
+      if(p.pending||p.factPending){name=node('span','purchase-name');const dot=node('span','pending-dot','●');dot.title=p.factPending?factStatus:'Ждёт ПК';dot.setAttribute('aria-label',dot.title);name.append(dot,title);row.title=p.factError||p.error||dot.title;}
       const date=node('input');date.type='date';date.value=c.day;
       date.min=isoDay(new Date(Date.now()+86400000));if(this.packet)date.max=p.deadline&&p.deadline<this.packet.end?p.deadline:this.packet.end;
       date.disabled=!!p.pinned;date.setAttribute('aria-label','Дата: '+p.title);date.onchange=()=>{this.changed(p,c,{day:date.value,removed:false});};
@@ -215,7 +228,7 @@ export class PhonePlan{
       const actions=node('button','purchase-more','⋯');actions.type='button';actions.id='planPurchaseMore-'+p.id;
       actions.setAttribute('aria-label','Действия: '+p.title);actions.setAttribute('aria-controls',popup.id);
       actions.setAttribute('aria-expanded','false');actions.disabled=!!p.factPending;
-      if(p.factPending)actions.title='Расход ждёт ПК';
+      if(p.factPending)actions.title=factStatus;
       actions.onclick=()=>{
         if(popup.matches(':popover-open')){
           const sameTrigger=actions.getAttribute('aria-expanded')==='true';
@@ -303,7 +316,7 @@ export class PhonePlan{
     for(const point of graphSamples(curve))for(const [key,other,color] of [['free','cushion','var(--accent)'],['cushion','free','#b28245']]){
       const text=document.createElementNS('http://www.w3.org/2000/svg','text');text.classList.add('graph-value');text.setAttribute('x',[2,160,318][point.position]);text.setAttribute('y',Math.max(9,Math.min(86,y(point[key])+(point[key]>=point[other]?-5:11))));text.setAttribute('text-anchor',['start','middle','end'][point.position]);text.setAttribute('fill',color);text.textContent=(point[key]/100000).toLocaleString('ru-RU',{maximumFractionDigits:1});svg.append(text);
     }
-    const minimum=Math.min(...curve.map(p=>p.cushion)),info=document.getElementById('planMinimum');info.textContent='Минимум подушки: '+money(minimum);info.classList.toggle('negative',minimum<0);
+    const minimum=Math.min(...curve.map(p=>p.cushion)),info=document.getElementById('planMinimum');info.textContent='Минимум подушки: '+thousands(minimum)+' тыс. ₽';info.title=money(minimum);info.classList.toggle('negative',minimum<0);
     if(curve.some(p=>p.free<0))info.append(document.createTextNode(' · есть нехватка свободных денег'));
   }
   renderStatus(){
@@ -317,11 +330,11 @@ export class PhonePlan{
     try{
       if(!this.packet||this.purchases.some(p=>p.pending))throw new Error('Сначала дождитесь приёма новых покупок компьютером.');
       for(const c of this.draft.choices){
-        const p=this.packet.purchases.find(p=>p.id===c.id),unchanged=p&&c.day===p.day&&c.included===p.included;
+        const p=operations(this.packet).find(p=>p.id===c.id),unchanged=p&&c.day===p.day&&c.included===p.included;
         if(!p||p.version!==c.version)throw new Error('Покупка изменилась на ПК. Проверьте сценарий.');
         if(c.included&&(!c.day||(!unchanged&&(c.day<=this.packet.start||c.day>this.packet.end))))throw new Error('Выберите будущие даты в пределах графика.');
       }
-      const now=Date.now();this.command={id:'scenario-'+crypto.randomUUID(),ts:now,updatedAt:now,text:'Сценарий телефона',source:'text',payload:{v:3,kind:'finance',mode:'phone_scenario',base:this.packet.version,choices:structuredClone(this.draft.choices)}};
+      const now=Date.now();this.command={id:'scenario-'+crypto.randomUUID(),ts:now,updatedAt:now,text:'Сценарий телефона',source:'text',payload:{v:3,kind:'finance',mode:'phone_scenario',base:this.packet.version,receipts:Array.isArray(this.packet.receipts),choices:structuredClone(this.draft.choices)}};
       await db.setSetting('phonePlanCommand',this.command);this.renderStatus();this.drive.schedule(true);
     }catch(error){document.getElementById('planStatus').textContent=error.message;}
   }
